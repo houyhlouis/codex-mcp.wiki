@@ -1,0 +1,293 @@
+# 使用指南
+
+[English](https://github.com/houyhlouis/codex-mcp/wiki/Usage) | 简体中文 · [返回 README](https://github.com/houyhlouis/codex-mcp/wiki/Home-zh-CN)
+
+本指南说明主代理（例如 Claude Code）如何通过本服务器与 Codex 协作。通常你只需用自然语言和主代理对话，工具由它替你调用。下面的 JSON 片段展示了背后发生的事情。请把 `TASK`、`TURN`、`PENDING_ID` 等占位符换成真实 ID。
+
+- [基本流程](#基本流程)
+- [问题与审批](#问题与审批)
+- [后续指令、引导与中断](#后续指令引导与中断)
+- [原生子代理](#原生子代理)
+- [设置：模型、计划模式、审核方式、访问权限](#设置模型计划模式审核方式访问权限)
+- [参考文件、图片与技能](#参考文件图片与技能)
+- [审查、分叉、排队及其他控制](#审查分叉排队及其他控制)
+- [重启或断开连接之后](#重启或断开连接之后)
+- [一个完整的例子](#一个完整的例子)
+- [获得好结果的建议](#获得好结果的建议)
+
+## 基本流程
+
+1. **选择项目。** 主代理选定一个绝对路径的目录。`codex_projects` 可以创建它并返回 `project_id`：
+
+   ```json
+   {"action": "create", "path": "/Users/me/projects/demo"}
+   ```
+
+   对同一路径再次选择或创建，会返回同一个 `project_id`，所以 `codex_projects` 不需要 `request_id`。也可以把已有目录直接作为 `workdir` 传入。主目录本身、文件系统根目录以及服务器的私有文件夹会被拒绝。
+
+2. **启动任务。** `codex_start` 会立即返回任务，Codex 在后台工作：
+
+   ```json
+   {"project_id": "PROJECT_ID", "prompt": "修复解析器测试失败的问题并重新运行这些测试。", "request_id": "fix-parser-1"}
+   ```
+
+   `request_id` 是你为这次操作自己起的唯一标识。如果回复丢失，用相同的标识和相同的参数再调用一次，就会得到已保存的结果，不会启动第二个任务。一个标识只对应一组参数，换了参数再用同一个标识会报错。如果第一次调用失败了，或者无法确定它是否成功，重复调用只会告诉你这一状态，而不会再执行一遍。哪些工具需要这个标识，见[哪些调用需要 `request_id`](#哪些调用需要-request_id)。
+
+3. **跟踪进度。** 用上一次的游标调用 `codex_events`（从 `0` 开始）。`wait_seconds`（最多 25）会让调用等待新事件：
+
+   ```json
+   {"task_id": "TASK", "after": 0, "wait_seconds": 25}
+   ```
+
+   处理完这一页后保存返回的 `cursor`，再次调用。如果 `has_more` 为 true，立即获取下一页。每一页都会列出 `pending_requests`。
+
+   等待时可以加上 `"view": "compact"` 来节省上下文。[精简视图](https://github.com/houyhlouis/codex-mcp/wiki/Tools-zh-CN#精简视图)省略事件正文，保留任务状态和一页待处理请求。[待处理请求的分页](https://github.com/houyhlouis/codex-mcp/wiki/Tools-zh-CN#进度与历史记录)与事件分页相互独立。只要 `pending_requests_has_more` 为 true，就在下次调用时将 `pending_requests_next_cursor` 的值作为 `requests_cursor` 传入。
+
+4. **处理请求。** 见[问题与审批](#问题与审批)。
+
+5. **读取结果。** 状态变为 `completed`（或 `failed` / `interrupted`）后，`codex_get` 返回总结、修改的文件、带退出码的命令、计划和 token 用量。
+
+   写报告时，用带 `"view": "result"` 的 `codex_get` 更合适：它为这个回合返回一条记录，把 Codex *说了什么*与它*报告的*命令和文件修改分开，并在有内容缺失时告诉你。见[回合结果](https://github.com/houyhlouis/codex-mcp/wiki/Tools-zh-CN#回合结果与产物)。
+
+每个任务就是一个持久的 Codex 对话。相关的后续工作请继续使用同一个 `task_id`。
+
+**调用失败时**，请同时处理标有 `isError: true` 的工具结果和 JSON-RPC 错误。在工具结果或 JSON-RPC 错误的 `data`（如有）中查找 `"ok": false` 和 `error`，其中的 `code` 是稳定的错误代码。如果 `uncertain` 为 true，操作可能已经生效，请先检查任务。只有 `retryable` 为 true 时才可重试同一个调用。见[结果与错误](https://github.com/houyhlouis/codex-mcp/wiki/Tools-zh-CN#结果与错误)。
+
+## 问题与审批
+
+待处理请求会出现在 `codex_events`、`codex_get` 和 `codex_requests` 中。每个请求有一个 `kind`：
+
+| 类型 | Codex 需要什么 | 谁可以回答 |
+|---|---|---|
+| `parent_question` | 来自主代理的上下文或决定（`ask_parent`） | 主代理 |
+| `command_approval` | 在沙箱之外运行命令的许可 | 人工；主代理只能拒绝 |
+| `file_approval` | 应用补丁的许可 | 人工；主代理只能拒绝 |
+| `permissions` | 本轮所需的额外权限，例如联网 | 人工；主代理只能不授予任何权限 |
+| `user_input` | 需要用户回答的问题 | 人工 |
+| `elicitation` | 外部 MCP 工具的表单 | 人工；主代理可以拒绝 |
+
+回答请求时，把它的 `id` 作为 `pending_request_id` 传给 `codex_respond` 或 `codex_review_request`。这两个工具仍允许用 `request_id` 传入同一个 ID，但都不接受 `operation_id`。只有其他需要操作标识的工具才使用这个参数。见 [`request_id` 的两种含义](https://github.com/houyhlouis/codex-mcp/wiki/Tools-zh-CN#request_id-的两种含义)。
+
+**主代理用 `codex_respond` 回答 Codex 的提问。**
+
+```json
+{"request_id": "PENDING_ID", "response": {"text": "沿用现有的解析器接口，并运行它的单元测试。"}}
+```
+
+**需要人工决定时**，主代理调用 `codex_review_request`，传入 `pending_request_id`，将 `mode` 设为 `"prompt"`，并省略 `offset`（同时省略 `mode` 和 `offset` 也会进入表单审核流程）。如果客户端支持 MCP 表单提示，你会看到请求并做出选择。关闭提示框或超时都不会批准任何操作，主代理仍可用 `codex_respond` 拒绝请求。如果客户端不支持表单提示，请求会保持待处理状态，你可以用以下命令在终端中回答。
+
+```bash
+python3 server.py review PENDING_ID
+```
+
+**拒绝**随时都可以，不需要人工：
+
+```json
+{"request_id": "PENDING_ID", "response": {"decision": "decline"}}
+```
+
+有些命令只提供 `accept` 和 `cancel`，这时用 `cancel` 表示拒绝。对于 `permissions` 请求，`{"permissions": {}, "scope": "turn"}` 表示不授予任何权限。
+
+**Approve for me。** 启动任务时传入 `"approval_mode": "approve_for_me"`，或用 `codex_settings` 切换。之后由 Codex 自带的自动审核器决定符合条件的请求，它可以批准也可以拒绝，沙箱和项目边界保持不变。它与 `approval_relay` 设置无关，你不需要开启后者。
+
+沉默永远不代表批准。本轮结束或 Codex 连接重启时，请求会过期。过期的请求无法再回答；请恢复任务，让 Codex 重新发起请求。
+
+**文件审批与你看到的补丁绑定。** 每个待处理的文件审批都带有一个 `proposal_hash`。提示框和终端审核会自动把它发回去。如果在你做决定的过程中 Codex 修改了补丁，你的回答会被拒绝，请求保持待处理状态，这样你可以重新审核新的补丁。获准代为批准的主代理（`approval_relay`）必须把同一个 `proposal_hash` 传给 `codex_respond`。
+
+**含有隐藏内容的文件修改必须由你本人决定。** 如果补丁中有看起来像凭据的内容，服务器会在供审查的副本中把它隐藏起来，并给这个请求加上警告。这样的补丁只能由人来接受：在客户端的提示框里，或者在终端里。即使启用了 `approval_relay`，主代理也不能接受，因为除了你，没有人能审查被隐藏的内容。
+
+**每个决定都会留下一条记录**，说明是谁做的决定、针对的是哪个补丁。见[请求涉及哪些权限、谁做了决定](https://github.com/houyhlouis/codex-mcp/wiki/Tools-zh-CN#请求涉及哪些权限谁做了决定)。
+
+**列表会缩短大型请求的内容。** 较大的补丁只显示摘要和预览。调用 `codex_review_request` 并将 `mode` 设为 `"details"`，即可分页读取完整内容，不会弹出提示框（省略 `offset` 时从 `0` 开始）。也可以沿用旧版调用方式，省略 `mode` 并将 `offset` 设为 `0`。见[大型请求](https://github.com/houyhlouis/codex-mcp/wiki/Tools-zh-CN#大型请求)。
+
+## 后续指令、引导与中断
+
+- **后续指令**：在本轮结束后发送，可以同时更换模型：
+
+  ```json
+  {"task_id": "TASK", "prompt": "接下来增加 --json 参数并更新测试。", "request_id": "follow-1"}
+  ```
+
+- **引导**正在进行的一轮。使用 `codex_get` 返回的当前 `turn_id`：
+
+  ```json
+  {"task_id": "TASK", "prompt": "先不要管文档，专注于失败的测试。", "mode": "steer", "expected_turn_id": "TURN", "request_id": "steer-1"}
+  ```
+
+- **中断**：使用 `codex_interrupt`（`task_id`、`expected_turn_id`、`request_id`）。任务先变为 `interrupting`，Codex 确认后变为 `interrupted`。
+
+同一目录（或其子目录）中同一时间只能有一个独立任务在运行。如需并行工作，请使用不同的目录，例如不同的 Git 工作树。
+
+## 原生子代理
+
+用 `codex_delegate` 让父任务委派工作。子代理由 Codex 自己创建，桥接服务不会直接创建它们：
+
+```json
+{"task_id": "TASK", "prompt": "用一个子代理检查解析器，另一个检查它的测试。修改文件前先汇报发现。", "request_id": "delegate-1"}
+```
+
+如果父任务正在运行，还要传入 `expected_turn_id`。
+
+- `codex_subagents` 列出经过验证的子代理，每个子代理都有自己的 `task_id`。请按结果中的 `next_steps` 继续调用，直到它变为 `[]`，这样才能完成发现阶段并列出全部已验证的子代理。
+- 轮询父任务的事件时会包含子代理的事件和请求（`include_descendants` 默认为 true）。
+- 只有 `codex_events` 接受 `include_descendants`。将其设为 `false` 并传入 `task_id`，默认视图、精简视图和结果视图就只返回该任务的事件和待处理请求。单独调用 `codex_requests` 时没有 `include_descendants` 参数，查询范围仍是整个任务组。即使只观察一个任务，结果视图仍可能报告任务组的占用情况或用量变化。如果 `requests_cursor` 与当前范围不兼容，请省略该游标并重新开始。
+- 只要还有子代理在工作，`family_status` 就保持 `active`。父任务这一轮结束并不代表所有子代理都已完成。
+- 如果子代理标有 `can_accept_direct_input: false`，请通过父任务用 `codex_delegate` 向它发送指令。
+- 对于需要明确交付的工作，可以给 `codex_delegate` 加上 `contract`：目标、要交付什么、如何检查。反过来，Codex 也可以给问题附上选项，由主代理选择其中一个来回答。见[结构化问题与委派约定](https://github.com/houyhlouis/codex-mcp/wiki/Tools-zh-CN#结构化问题与委派约定)。
+- 如果取消子代理的审批后父任务一直在等待，请中断父任务的这一轮，等待 `interrupted`，再发送一条说明下一步做法的后续指令。
+
+## 设置：模型、计划模式、审核方式、访问权限
+
+`codex_models` 列出可用的模型及其推理强度和服务等级，请只使用其中列出的组合。`codex_settings` 读取或修改任务设置：
+
+```json
+{"task_id": "TASK", "scope": "next", "collaboration_mode": "plan", "request_id": "plan-1"}
+```
+
+| 范围 | 作用 |
+|---|---|
+| `get` | 读取当前设置（不需要 `request_id`） |
+| `next` | 作用于之后的各轮：`model`、`effort`、`approval_mode`、`collaboration_mode`、`service_tier`、`access` |
+| `current` | 只作用于正在进行的一轮（需要 `expected_turn_id`）：`model`、`effort`、`approval_mode`、`service_tier` |
+
+计划模式（`collaboration_mode: "plan"`）让 Codex 只提出计划而不实施；切换回 `default` 后再实施。`access` 可以是同一项目内的 `read` 或 `write`。`service_tier: "default"` 会清除之前选择的服务等级。
+
+## 参考文件、图片与技能
+
+`codex_start`、`codex_send` 和 `codex_queue` 可以接收额外输入，路径相对于项目目录：
+
+```json
+{"task_id": "TASK", "prompt": "根据规格说明和截图提出修复方案。", "context_files": ["docs/spec.md"], "images": ["screenshots/bug.png"], "request_id": "context-1"}
+```
+
+- `context_files`：最多 20 个 UTF-8 文本文件，每个最多 256 KiB（262,144 字节），总计最多 512 KiB（524,288 字节），均按磁盘上的字节数计算（包含开头的 UTF-8 字节顺序标记）。如果文件不是有效的 UTF-8 文本，调用会在任何操作开始之前被拒绝，返回 `invalid_arguments`（`Context file "notes/bad.txt" is not valid UTF-8 text`，其中为传入的路径）；不会向 Codex 发送任何内容，不会创建任务，也不会占用工作区。修复文件后，请换一个新的 `request_id` 重新调用。
+- `images`：最多 10 个 PNG、JPEG、WebP 或 GIF 文件，每个 20 MiB。Codex 读取前会先复制到私有存储中。
+- `skills`：来自 `codex_skills` 的技能名称。
+- `output_schema`（仅 start/send）：Codex 最终回答的 JSON Schema。
+
+不会跟随符号链接。
+
+## 审查、分叉、排队及其他控制
+
+| 目的 | 工具及主要参数 |
+|---|---|
+| 代码审查 | `codex_review`，`target` 为 `uncommittedChanges`、`baseBranch`（加 `branch`）、`commit`（加 `commit`）或 `custom`（加 `instructions`） |
+| 分叉对话 | `codex_fork`（可选 `name`、`last_turn_id`）。只复制历史，不创建 Git 工作树 |
+| 排队后续指令 | `codex_queue`，`action` 为 `list`、`add`、`update`、`delete`、`reorder`、`start`。空闲任务可能会立即执行新加入的条目 |
+| 查看差异 | `codex_diff`（Codex 报告的最近一轮差异） |
+| 压缩历史 | `codex_compact`（会消耗模型额度） |
+| 重命名 / 归档 / 恢复 | `codex_rename`、`codex_archive`（`action` 为 `archive` 或 `unarchive`） |
+| 撤销对话轮次 | `codex_revert`，传入 `before_turn_id` 和 `confirm_history_only: true`。**不会还原文件** |
+| 永久删除 | `codex_delete`，`confirm_thread_id` 必须等于任务的 `thread_id` |
+| 后台进程 | `codex_terminals`（`list`、`terminate`、`clean`） |
+| 持久目标 | `codex_goal`。只有在用户明确要求时才修改（`user_requested: true`） |
+| 导入原生会话 | `codex_sessions`（先 `list`，再用 `thread_id` 和 `confirm_stopped: true` 进行 `import`）。列出同一项目中来自 Codex CLI、VS Code 扩展、`codex exec` 或 app-server 客户端的原生 Codex 对话 |
+| 账户额度 | `codex_usage` |
+
+全部参数见[工具参考](https://github.com/houyhlouis/codex-mcp/wiki/Tools-zh-CN)。
+
+### 哪些调用需要 `request_id`
+
+会改变状态的调用都要带一个 `request_id`：这是你自己起的唯一标识，重复的调用会被认出来，而不会执行两次。
+
+| 工具 | 是否需要 `request_id` |
+|---|---|
+| `codex_start`、`codex_send`、`codex_resume`、`codex_interrupt`、`codex_delegate`、`codex_fork`、`codex_rename`、`codex_archive`、`codex_delete`、`codex_compact`、`codex_revert`、`codex_review` | 始终需要 |
+| `codex_settings` | `scope` 为 `next` 或 `current` 时需要 |
+| `codex_queue`、`codex_terminals`、`codex_sessions` | 除 `list` 以外的所有 `action` 都需要 |
+| `codex_goal` | `set` 和 `clear` 需要 |
+| `codex_projects` 以及只读取信息的工具 | 不需要 |
+| `codex_respond`、`codex_review_request` | 这里的 `request_id` 是待处理请求的 `id`，不是操作标识 |
+
+## 重启或断开连接之后
+
+- **MCP 客户端断开或重启。** 不会丢失任何东西，broker 仍在运行。从保存的游标继续轮询 `codex_events` 即可。
+- **broker 或 Codex 重启。** 正在进行的任务变为 `needs_resume`，待处理请求过期。调用 `codex_resume`，查看 `codex_history`，如有需要再发送后续指令。不会自动重放任何内容。
+- **状态为 `uncertain`。** 某个操作的确认丢失了。重试之前先查看 `codex_get` 和 `codex_history`，不要盲目重复工作。
+- **到底发生了什么？** `codex_resume` 的结果中有一份[核对报告](https://github.com/houyhlouis/codex-mcp/wiki/Tools-zh-CN#核对报告)：请求了什么、Codex 确认了什么、从它的历史中恢复了什么、还有什么不清楚，以及接下来可以安全地做什么。
+- **回合已经结束，但项目仍被占用。** 回合结束时，服务器会向 Codex 询问项目里是否还有东西会运行，一旦确认没有，就立即释放项目。如果项目仍被占用，说明确实还有未完成的事情：排队中的指令、处于活动状态的目标、后台终端，或者结果未知的操作。拒绝信息和 `codex_get` 中的 `workspace_claims` 会指出是哪一项。在 Linux 上，服务器还会查找 Codex 已不再跟踪的命令，并列出它们的进程号。如果停止后台服务时仍有工作在运行，项目会一直被占用，直到你对那个任务调用 `codex_resume`，因为重启前启动的命令可能仍在运行。可以暂停或清除目标、清空队列或停止后台终端；调用 `codex_resume` 会立即重新检查。见[项目为何一直被占用](https://github.com/houyhlouis/codex-mcp/wiki/Tools-zh-CN#项目为何一直被占用)。
+- **部分进度文本缺失。** 输出量过大时，服务器会跳过一部分流式文本，并用 `bridge/event_gap` 事件标出位置。最终结果和审批请求绝不会被跳过。完整输出可以用 `codex_history` 查看。
+- **重启后结果可能不完整。** 这时 `codex_get` 会显示 `evidence_complete: false`，原因列在 `evidence_gaps` 中。用 `codex_history` 翻页查看 Codex 保存的内容。
+
+## 一个完整的例子
+
+这个例子跟随一个任务从开始到交付，中间包含一次提问、一次审批和一次重启。JSON 代码块是主代理调用工具时使用的参数。
+
+**1. 开始。** 用户要求修改一个已有的项目，并希望亲自决定审批：
+
+```json
+{"workdir": "/Users/me/projects/shop", "prompt": "为结账表单添加输入校验，并运行测试。", "approval_mode": "ask", "request_id": "checkout-start-1"}
+```
+
+`codex_start` 立即返回 `task_id`，状态为 `running`。
+
+**2. 等待。** 主代理用精简视图轮询，这样占用的上下文很少：
+
+```json
+{"task_id": "TASK", "after": 0, "wait_seconds": 25, "view": "compact"}
+```
+
+它保存返回的 `cursor`，并在下一次调用中作为 `after` 传入。
+
+如果同时运行着多个任务，一次调用就可以同时观察它们，见[同时观察多个任务](https://github.com/houyhlouis/codex-mcp/wiki/Tools-zh-CN#同时观察多个任务)。
+
+**3. Codex 向主代理提问。** 某一页列出了一个 `"kind": "parent_question"` 的待处理请求。主代理知道答案，自己回答：
+
+```json
+{"request_id": "PENDING_ID", "response": {"text": "服务端也要做校验。测试用 npm test 运行。"}}
+```
+
+**4. Codex 请求审批。** 之后出现了一个 `"kind": "command_approval"` 的请求，因为 `npm install` 需要联网。这不能由主代理决定。它把请求展示给用户：
+
+```json
+{"pending_request_id": "PENDING_ID", "mode": "prompt"}
+```
+
+调用 `codex_review_request` 后，支持表单提示的客户端会显示这条命令，由用户选择接受或拒绝。如果结果是 `"status": "pending"`，可能是客户端无法显示提示框，也可能是用户关闭了提示框或取消了操作。这时请用以下命令在终端中审核。
+
+```bash
+python3 server.py review PENDING_ID
+```
+
+如果用户在对话里表示不同意，主代理可以自己发送拒绝：
+
+```json
+{"request_id": "PENDING_ID", "response": {"decision": "decline"}}
+```
+
+**5. 电脑重启了。** 重启后的下一次轮询显示状态为 `needs_resume`。第 4 步的审批请求已经过期，不会自动重复任何操作。主代理重新加载对话，并查看 Codex 保存了什么：
+
+```json
+{"task_id": "TASK", "request_id": "checkout-resume-1"}
+```
+
+```json
+{"task_id": "TASK", "kind": "turns", "limit": 5}
+```
+
+第一个调用是 `codex_resume`，第二个是 `codex_history`。历史记录显示，回合在测试运行之前就被打断了，于是主代理在同一个对话中发送后续指令：
+
+```json
+{"task_id": "TASK", "prompt": "电脑刚刚重启了。请检查之前的改动，完成剩余工作并运行测试。", "request_id": "checkout-continue-1"}
+```
+
+**6. 交付。** 状态变为 `completed` 后，主代理读取这个回合的结果：
+
+```json
+{"task_id": "TASK", "view": "result"}
+```
+
+它向用户报告 Codex *声称*做了什么、*报告*了哪些命令和文件修改，以及 `evidence_completeness.gaps` 中列出的任何内容。如果回合以 `failed` 或 `interrupted` 结束，就如实说明，而不是把工作说成已经完成。
+
+这个例子的要点：
+
+- 每个新操作都使用新的操作标识（`checkout-start-1`、`checkout-resume-1` 等）。第 3 步和第 4 步使用待处理请求的 ID。示例分别用了两种有效的传参名称，即 `request_id` 和 `pending_request_id`。
+- 主代理回答向它提出的问题；审批只能由用户决定。
+- 重启之后：先 `codex_resume`，再 `codex_history`，然后再做决定。绝不要盲目地重新发送原来的提示词。
+
+## 获得好结果的建议
+
+- 给 Codex 明确的目标、预期结果以及测试方法。
+- 切勿在提示词或回答中放入密码、令牌或密钥。
+- 如实报告结果：`interrupted` 或 `failed` 的一轮不算成功。请查看 `codex_get` 中命令的退出码。
+- 把 [examples/CLAUDE.zh-CN.md](https://github.com/houyhlouis/codex-mcp/wiki/CLAUDE-zh-CN) 的内容复制到项目中，让主代理遵循这些规则。

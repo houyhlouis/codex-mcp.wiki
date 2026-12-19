@@ -1,1 +1,272 @@
-Welcome to the codex-mcp wiki!
+# Codex MCP
+
+English | [简体中文](https://github.com/houyhlouis/codex-mcp/wiki/Home-zh-CN)
+
+[![houyhlouis/codex-mcp MCP server](https://glama.ai/mcp/servers/houyhlouis/codex-mcp/badges/score.svg)](https://glama.ai/mcp/servers/houyhlouis/codex-mcp)
+[![Tests](https://github.com/houyhlouis/codex-mcp/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/houyhlouis/codex-mcp/actions/workflows/tests.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](#requirements)
+[![MIT License](https://img.shields.io/badge/License-MIT-green)](https://github.com/houyhlouis/codex-mcp/blob/ddd5f20a2df7c3b2e185418dd451f99261ec0f6c/LICENSE)
+
+![Windows](https://img.shields.io/badge/Windows-supported-0078D4)
+![macOS](https://img.shields.io/badge/macOS-supported-000000?logo=apple&logoColor=white)
+![Linux](https://img.shields.io/badge/Linux-supported-FCC624?logo=linux&logoColor=black)
+
+**Let Claude Code (or another compatible MCP client) hand coding work to your local OpenAI Codex CLI, and keep a two-way conversation with it.**
+
+Codex MCP is a small local MCP server. It turns the Codex CLI on your computer into a persistent coding subagent for your main AI agent:
+
+- **Persistent conversations.** Start a task, send follow-ups, steer or interrupt it, and resume it after a restart.
+- **Two-way communication.** Codex can ask the main agent questions (`ask_parent`), and the main agent answers them.
+- **Safe approvals.** Nothing is approved silently. Approvals go to you, or to Codex's own automatic reviewer if you choose *Approve for me*.
+- **Project-scoped sandbox.** Codex's commands can change files only in the task's project folder, and they have no network access unless you approve it. Outside the project they can read only what programs need to run. See [security](https://github.com/houyhlouis/codex-mcp/wiki/Security-model#project-boundary-and-sandbox).
+- **Native Codex features.** Subagents, plan mode, code review, forks, queues, history and more: 34 tools in total.
+- **Parallel work and limits.** Optional Git worktrees give parallel tasks their own checkout and hand back a reviewable patch; small plans start dependent steps in order; family budgets cap turns, time, tokens and stored output.
+- **No extra dependencies.** Uses only the Python standard library. Works on Windows, macOS and Linux, using local pipes and sockets only (never a network port).
+
+## Contents
+
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Your first task](#your-first-task)
+- [Approvals](#approvals)
+- [Updating and uninstalling](#updating-and-uninstalling)
+- [Troubleshooting](#troubleshooting)
+- [How it works](#how-it-works)
+- [Documentation](#documentation)
+- [Development](#development)
+
+## Requirements
+
+| You need | Version | Check with |
+|---|---|---|
+| Python | 3.11 or newer | `python3 --version` (Windows: `py -3 --version`) |
+| OpenAI Codex CLI | 0.167.0 or newer | `codex --version` |
+| A Codex sign-in | ChatGPT account or API key | `codex login status` |
+| An MCP client | Claude Code, Claude Desktop, or [another stdio client](https://github.com/houyhlouis/codex-mcp/wiki/Installation#other-mcp-clients) | |
+
+With valid settings, clients can discover and list tools in either profile (`full` or `core`) before you install Codex. Calls that use the broker need a working Codex CLI. Sign in to run a model.
+
+Codex's own sandbox must work on your computer. The bridge never turns it off. On Windows, use a supported [native MXC/elevated sandbox](https://github.com/houyhlouis/codex-mcp/wiki/Installation#windows-notes). The bridge refuses the legacy `unelevated` mode.
+
+## Installation
+
+The steps below use Claude Code. For other clients, see [Step 5](#step-5-connect-your-mcp-client) and [docs/installation.md](https://github.com/houyhlouis/codex-mcp/wiki/Installation).
+
+### Step 1: Install Python
+
+- **Windows:** Install Python 3.11+ from [python.org](https://www.python.org/downloads/). In the installer, tick **Add python.exe to PATH**. This also installs the `py` launcher used below.
+- **macOS:** `brew install python`, or use the installer from python.org.
+- **Linux:** Use your distribution's package, for example `sudo apt install python3`.
+
+### Step 2: Install and sign in to Codex
+
+```bash
+npm install -g @openai/codex
+codex login
+```
+
+Any official installation method works. See [OpenAI's Codex CLI guide](https://developers.openai.com/codex/cli). Then check:
+
+```bash
+codex --version
+codex login status
+```
+
+The version must be **0.167.0 or newer**. Run `codex update` to upgrade an older installation.
+
+### Step 3: Download Codex MCP
+
+This guide covers the [unreleased 0.4.0 candidate](https://github.com/houyhlouis/codex-mcp/wiki/Changelog). The latest GitHub release is `v0.3.0`. Check your copy with `python3 server.py --version`.
+
+Get the code from the [codex-mcp repository](https://github.com/houyhlouis/codex-mcp) and keep the folder in a permanent location (for example `~/tools/codex-mcp` or `C:\Tools\codex-mcp`), because your MCP client runs the server from there. The repository is public, so you don't need a GitHub account.
+
+- **Git:**
+
+  ```bash
+  git clone https://github.com/houyhlouis/codex-mcp.git
+  cd codex-mcp
+  ```
+
+- **GitHub Desktop:** Choose **File → Clone repository**, open the **URL** tab, enter `https://github.com/houyhlouis/codex-mcp`, choose a local path, and click **Clone**.
+- **ZIP:** On the [latest release](https://github.com/houyhlouis/codex-mcp/releases/latest) page, download **Source code (zip)** and extract it. Rename the extracted folder to `codex-mcp`.
+
+Nothing needs to be installed after downloading: the server runs straight from this folder. If you would rather have a `codex-local-mcp` command, see [installing as a Python package](https://github.com/houyhlouis/codex-mcp/wiki/Installation#installing-as-a-python-package-optional).
+
+### Step 4: Check that it works
+
+Run these commands in the `codex-mcp` folder.
+
+macOS / Linux:
+
+```bash
+python3 server.py --version
+python3 server.py status
+```
+
+Windows (PowerShell):
+
+```powershell
+py -3 server.py --version
+py -3 server.py status
+```
+
+`status` starts the background broker and Codex, then prints JSON that should include `"signed_in": true`. It does not run a model or use any quota. The broker keeps running in the background and is started again automatically when it is needed.
+
+### Step 5: Connect your MCP client
+
+**Claude Code.** Run this inside the `codex-mcp` folder.
+
+macOS / Linux:
+
+```bash
+claude mcp add --transport stdio --scope user codex -- python3 "$PWD/server.py" serve
+```
+
+Windows (PowerShell):
+
+```powershell
+claude mcp add --transport stdio --scope user codex -- py -3 "$PWD\server.py" serve
+```
+
+`--scope user` makes the server available in all your projects. Leave it out to add it to the current project only. Check the connection with `claude mcp list`, or type `/mcp` inside Claude Code. `codex` should show as connected.
+
+**Claude Desktop and other clients.** Add this to the client's MCP configuration file (for Claude Desktop: **Settings → Developer → Edit Config**), then restart the client:
+
+```json
+{
+  "mcpServers": {
+    "codex": {
+      "command": "python3",
+      "args": ["/absolute/path/to/codex-mcp/server.py", "serve"]
+    }
+  }
+}
+```
+
+On Windows use `"command": "py"` and `"args": ["-3", "C:\\Tools\\codex-mcp\\server.py", "serve"]`. Ready-made files: [examples/mcp.json](https://github.com/houyhlouis/codex-mcp/blob/ddd5f20a2df7c3b2e185418dd451f99261ec0f6c/examples/mcp.json) and [examples/mcp.windows.json](https://github.com/houyhlouis/codex-mcp/blob/ddd5f20a2df7c3b2e185418dd451f99261ec0f6c/examples/mcp.windows.json).
+
+By default, the server lists all 34 tools; an optional smaller tool list (`--tool-profile core`, not yet evaluated with a real model) is documented under [tool profiles](https://github.com/houyhlouis/codex-mcp/wiki/Installation#tool-profiles).
+
+### Step 6 (optional): Teach your agent the workflow
+
+Copy [examples/CLAUDE.md](https://github.com/houyhlouis/codex-mcp/wiki/CLAUDE) into your project's `CLAUDE.md` (or your agent's instructions file). It explains how to poll for progress, answer questions and treat approvals.
+
+No configuration file is needed. Optional settings, such as a custom Codex path or concurrency limit, are described in [docs/configuration.md](https://github.com/houyhlouis/codex-mcp/wiki/Configuration).
+
+## Your first task
+
+Ask your main agent in plain language:
+
+```text
+Use Codex in this project to find out why the tests fail and fix them.
+Keep me updated and answer any questions it asks.
+```
+
+```text
+Create a new project folder ~/projects/todo-cli and ask Codex to build a small
+command-line to-do app with tests. Use "Approve for me" for this task.
+```
+
+```text
+Continue the same Codex conversation: add a --json flag and run the tests again.
+```
+
+Behind the scenes, the main agent selects a project with `codex_projects`, starts work with `codex_start`, and polls `codex_events` until the turn finishes. It answers Codex's questions with `codex_respond` and reads the result with `codex_get`. See the [usage guide](https://github.com/houyhlouis/codex-mcp/wiki/Usage) for the full workflow and more examples.
+
+For global `codex_events` polling with `view: "outcome"`, follow `tasks_next_offset`, accumulate returned per-task `cursors` across pages and page pending requests via `requests_cursor`. For one task, pass `task_id` with `include_descendants: false`. Handle both `isError: true` tool results and JSON-RPC errors, and inspect state before retrying uncertain calls. See the [tools reference](https://github.com/houyhlouis/codex-mcp/wiki/Tools).
+
+## Approvals
+
+Codex asks for approval before actions outside its sandbox, such as running a command that needs network access. You choose who decides for each task with `approval_mode`:
+
+| Mode | Who decides |
+|---|---|
+| `inherit` (default) | Whatever your Codex configuration already uses |
+| `ask` | You. The request is shown as a prompt in your MCP client, or you review it in a terminal |
+| `approve_for_me` | Codex's built-in automatic reviewer. It can approve or deny; the sandbox stays on |
+
+To inspect or resolve an existing pending approval proposal, call `codex_review_request` with its `pending_request_id` (while `codex_review` starts a new code review). Pass `mode` set to `"details"` to read the proposal in pages starting at `offset` `0` without prompting. Pass `mode` set to `"prompt"` without `offset` (even `0` is forbidden) to request a human decision. Omitting `mode` keeps legacy behavior where passing `offset` reads passively and omitting `offset` follows the form prompt path.
+
+The main agent can always *deny* a request, but it cannot *approve* one on your behalf unless you explicitly enable `approval_relay` in the [configuration](https://github.com/houyhlouis/codex-mcp/wiki/Configuration). If your client cannot show prompts, review the request in a terminal with the command below.
+
+```bash
+python3 server.py review REQUEST_ID
+```
+
+## Updating and uninstalling
+
+**Update** when no task is working. First check the old version with `python3 server.py --version` and keep a [private backup](https://github.com/houyhlouis/codex-mcp/wiki/Installation#backing-up-and-cleaning-up). If you use a settings file, stop the old broker with `python3 server.py --config FILE stop` using that same file.
+
+```bash
+cd codex-mcp
+python3 server.py stop
+git pull
+```
+
+For a ZIP installation, stop the broker first, then replace the folder with the **Source code (zip)** for your chosen [release](https://github.com/houyhlouis/codex-mcp/releases). On Windows, use `py -3 server.py stop`.
+
+When moving from 0.3.0 to the 0.4.0 candidate, narrow any overly broad [toolchain paths](https://github.com/houyhlouis/codex-mcp/wiki/Configuration#toolchain-paths). Both versions use database layout 11. **Restart your MCP client** after the update and inspect any uncertain operations with `codex_get` and `codex_history` before sending another prompt.
+
+The broker identity includes the version. Stopping it first prevents it from loading new files and avoids a version mismatch when you reconnect. A task interrupted by the stop keeps its project reserved until you call `codex_resume` for it.
+
+**Uninstall:**
+
+1. `python3 server.py stop`
+2. `claude mcp remove codex --scope user` (or remove the entry from your client's configuration)
+3. Delete the `codex-mcp` folder.
+4. Optionally delete the saved task history: `~/.local/state/codex-mcp` on macOS/Linux, `%LOCALAPPDATA%\CodexMCP` on Windows.
+
+## Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| Anything unclear | Run `python3 server.py doctor`. It can check the CLI version in a temporary home and query a running broker. By default it starts no broker and uses no model. See [troubleshooting](https://github.com/houyhlouis/codex-mcp/wiki/Troubleshooting#run-the-doctor-first). |
+| `Codex executable not found` | If `doctor` reports `config_ok` and `binary_missing`, check your client's `PATH` or update `codex_binary` to the full path in your [config file](https://github.com/houyhlouis/codex-mcp/wiki/Configuration). Malformed TOML gives `config_invalid`. |
+| `codex` does not appear in `/mcp` | Check the path in your client's configuration and run the same command by hand, for example `python3 /path/to/server.py status`. |
+| A broker from a different version, configuration or Codex home (`CODEX_HOME`) is running | Run `python3 server.py stop` (with the same `--config` if you use one), then retry. Use one state folder (`state_dir`) per Codex home. |
+| A task is stuck in `waiting` | It is waiting for an answer or approval. Ask the main agent to list pending requests, or run `server.py review REQUEST_ID`. |
+| A conversation cannot be read or resumed | Native refusals preserve existing workspace claims and report a redacted `native_rejected` error with a numeric `native_code` when available, while transport failures or lost acknowledgements can return other error codes or uncertain delivery. Inspect `codex_get` and `codex_history`, then deliberately retry `codex_resume` with a new `operation_id` if recovery is still needed. Failed inspection alone never justifies deletion, and `codex_delete` is permanent with explicit intent and `confirm_thread_id`. See [docs/troubleshooting.md](https://github.com/houyhlouis/codex-mcp/wiki/Troubleshooting#common-problems). |
+| Something else | See [docs/troubleshooting.md](https://github.com/houyhlouis/codex-mcp/wiki/Troubleshooting). The private log is `broker.log` in the state folder. |
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[Main agent<br/>e.g. Claude Code] <-->|MCP over stdio| B[server.py serve]
+    B <-->|private local socket / pipe| C[Background broker]
+    C <-->|app-server protocol| D[Codex CLI]
+    D --> E[Your project]
+```
+
+The MCP server that your client starts is a thin adapter. A background *broker* owns the Codex connection, stores tasks and events in a private SQLite database, and keeps running when the client disconnects. A reconnecting client can catch up from where it left off. See [architecture](https://github.com/houyhlouis/codex-mcp/wiki/Architecture) and [security](https://github.com/houyhlouis/codex-mcp/wiki/Security-model).
+
+The sandbox applies to the commands Codex runs, not to Codex itself: the Codex process still uses your sign-in and the network to reach the model. [Security](https://github.com/houyhlouis/codex-mcp/wiki/Security-model#project-boundary-and-sandbox) lists exactly what commands can read and change.
+
+## Documentation
+
+Browse these guides in English or Simplified Chinese on the [GitHub Wiki](https://github.com/houyhlouis/codex-mcp/wiki).
+
+| Guide | What it covers |
+|---|---|
+| [Installation details](https://github.com/houyhlouis/codex-mcp/wiki/Installation) | Other MCP clients, package install, Windows notes, running the broker manually |
+| [Usage guide](https://github.com/houyhlouis/codex-mcp/wiki/Usage) | The task workflow, approvals, subagents, plan mode, forks, queues, recovery |
+| [Tool reference](https://github.com/houyhlouis/codex-mcp/wiki/Tools) | All 34 tools, their arguments, task states and response formats |
+| [Configuration](https://github.com/houyhlouis/codex-mcp/wiki/Configuration) | Optional settings file |
+| [Troubleshooting](https://github.com/houyhlouis/codex-mcp/wiki/Troubleshooting) | Common errors and how to fix them |
+| [Security](https://github.com/houyhlouis/codex-mcp/wiki/Security-model) | Trust model, sandbox, approvals and stored data |
+| [Architecture](https://github.com/houyhlouis/codex-mcp/wiki/Architecture) | Components, message flow and delivery guarantees |
+| [Limitations](https://github.com/houyhlouis/codex-mcp/wiki/Limitations) | What is intentionally not supported, and workarounds |
+| [Development](https://github.com/houyhlouis/codex-mcp/wiki/Development) | Tests, CI, live checks and release packaging |
+| [Changelog](https://github.com/houyhlouis/codex-mcp/wiki/Changelog) | Release notes |
+
+## Development
+
+```bash
+python3 -m unittest discover -v
+```
+
+The offline suite uses a simulated Codex process and uses no model quota. [CI](https://github.com/houyhlouis/codex-mcp/actions/workflows/tests.yml) runs it on Windows, macOS and Linux with Python 3.11 and 3.14 after every push, and also checks the native protocol against the tested Codex version. See [docs/development.md](https://github.com/houyhlouis/codex-mcp/wiki/Development) and [CONTRIBUTING.md](https://github.com/houyhlouis/codex-mcp/wiki/Contributing).
+
+## License
+
+[MIT](https://github.com/houyhlouis/codex-mcp/blob/ddd5f20a2df7c3b2e185418dd451f99261ec0f6c/LICENSE)
